@@ -1,0 +1,6 @@
+{
+  "name": "AR-7X Tactical Arena",
+  "description": "3D sci-fi wave-based arena shooter with procedural synthwave audio and clean mobile-ready HUD.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

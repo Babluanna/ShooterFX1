@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+    <title>AR-7X Tactical Arena</title>
+    <meta name="description" content="3D sci-fi wave-based arena shooter with procedural synthwave audio and clean mobile-ready HUD." />
+    <meta property="og:title" content="AR-7X Tactical Arena" />
+    <meta property="og:description" content="3D sci-fi wave-based arena shooter with procedural synthwave audio and clean mobile-ready HUD." />
+    <meta property="og:type" content="website" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link href="https://fonts.googleapis.com/css2?family=Chakra+Petch:wght@500;600;700&family=JetBrains+Mono:wght@500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet" />
+  </head>
+  <body class="bg-[#0b0f14] text-slate-100 overflow-hidden select-none" style="background-color:#0b0f14;color:#f1f5f9;">
+    <div id="root"></div>
+    <script>
+      setTimeout(function () {
+        if (document.documentElement.dataset.appMounted === '1') return;
+        var root = document.getElementById('root');
+        if (!root || root.childElementCount > 0) return;
+        root.innerHTML =
+          '<div style="position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:24px;background:#0b0f14;color:#f1f5f9;font-family:system-ui,sans-serif;text-align:center;">' +
+            '<div style="max-width:420px;border:1px solid rgba(255,255,255,0.16);background:#111827;border-radius:12px;padding:24px;">' +
+              '<div style="font-size:18px;font-weight:700;margin-bottom:8px;">Build Step Required on GitHub Pages</div>' +
+              '<div style="font-size:13px;line-height:1.5;color:#cbd5e1;">This site is currently serving uncompiled source files. In your GitHub repository, open <strong>Settings &rarr; Pages &rarr; Source</strong> and select <strong>GitHub Actions</strong>, then re-run the deploy workflow.</div>' +
+            '</div>' +
+          '</div>';
+      }, 3500);
+    </script>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
+
