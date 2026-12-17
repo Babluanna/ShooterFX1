@@ -1,18 +1,30 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { SoundEngine } from './audio/soundEngine';
 import { GameHud } from './components/GameHud';
+import { HomeLobby } from './components/HomeLobby';
+import { LoadingScreen } from './components/LoadingScreen';
 import { PauseAndEndModal } from './components/PauseAndEndModal';
-import { StartOverlay } from './components/StartOverlay';
 import { ArenaEngine } from './game/ArenaEngine';
-import { GameSettings, HudSnapshot, TouchInputState } from './types/game';
+import { WEAPON_CATALOG } from './game/weapons';
+import {
+  GameSettings,
+  HudSnapshot,
+  MapId,
+  PlayerProgress,
+  TouchInputState,
+  WeaponId,
+} from './types/game';
 
-const SETTINGS_STORAGE_KEY = 'ar7x_arena_settings_v1';
+const SETTINGS_STORAGE_KEY = 'ar7x_arena_settings_v2';
+const PROGRESS_STORAGE_KEY = 'ar7x_arena_progress_v1';
 
 const INITIAL_HUD: HudSnapshot = {
-  phase: 'start',
+  phase: 'loading',
+  mapId: 'vault',
+  weaponId: 'ar7x',
   hp: 100,
   maxHp: 100,
-  shield: 85,
+  shield: 100,
   maxShield: 100,
   wave: 1,
   totalWaves: 10,
@@ -21,7 +33,6 @@ const INITIAL_HUD: HudSnapshot = {
   wavePhase: 'combat',
   intermissionSec: 0,
   ammoInMag: 30,
-  ammoReserve: 90,
   magSize: 30,
   weaponName: 'AR-7X',
   isReloading: false,
@@ -32,8 +43,11 @@ const INITIAL_HUD: HudSnapshot = {
   hitMarkerTimer: 0,
   hitMarkerCrit: false,
   damageFlashTimer: 0,
+  healFlashTimer: 0,
+  nearbyDoorPrompt: null,
   kills: 0,
   headshots: 0,
+  creditsEarnedRun: 0,
   totalElapsedSec: 0,
   pointerLocked: false,
 };
@@ -48,6 +62,19 @@ function loadInitialSettings(): GameSettings {
         muted: Boolean(parsed.muted),
         showTouchControls:
           typeof parsed.showTouchControls === 'boolean' ? parsed.showTouchControls : true,
+        graphics:
+          parsed.graphics === 'low' ||
+          parsed.graphics === 'medium' ||
+          parsed.graphics === 'high' ||
+          parsed.graphics === 'ultra'
+            ? parsed.graphics
+            : 'high',
+        selectedMap:
+          parsed.selectedMap === 'vault' ||
+          parsed.selectedMap === 'docks' ||
+          parsed.selectedMap === 'atrium'
+            ? parsed.selectedMap
+            : 'vault',
       };
     }
   } catch {
@@ -57,6 +84,37 @@ function loadInitialSettings(): GameSettings {
     sensitivity: 1.0,
     muted: false,
     showTouchControls: true,
+    graphics: 'high',
+    selectedMap: 'vault',
+  };
+}
+
+function loadInitialProgress(): PlayerProgress {
+  try {
+    const raw = localStorage.getItem(PROGRESS_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<PlayerProgress>;
+      const unlocked = Array.isArray(parsed.unlockedWeapons)
+        ? (parsed.unlockedWeapons.filter((id) => id in WEAPON_CATALOG) as WeaponId[])
+        : (['ar7x'] as WeaponId[]);
+      if (!unlocked.includes('ar7x')) unlocked.unshift('ar7x');
+      const equipped =
+        parsed.equippedWeapon && unlocked.includes(parsed.equippedWeapon)
+          ? parsed.equippedWeapon
+          : 'ar7x';
+      return {
+        credits: typeof parsed.credits === 'number' ? Math.max(0, parsed.credits) : 600,
+        unlockedWeapons: unlocked,
+        equippedWeapon: equipped,
+      };
+    }
+  } catch {
+    // Ignore storage errors
+  }
+  return {
+    credits: 600,
+    unlockedWeapons: ['ar7x'],
+    equippedWeapon: 'ar7x',
   };
 }
 
@@ -66,11 +124,11 @@ export default function App() {
   const soundRef = useRef<SoundEngine | null>(null);
 
   const [settings, setSettings] = useState<GameSettings>(() => loadInitialSettings());
+  const [progress, setProgress] = useState<PlayerProgress>(() => loadInitialProgress());
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
   const [isPortraitMobile, setIsPortraitMobile] = useState(false);
   const [webglError, setWebglError] = useState<string | null>(null);
 
-  // Detect portrait orientation on small touch screens for gentle landscape nudge
   useEffect(() => {
     const checkOrientation = () => {
       const coarse = window.matchMedia('(pointer: coarse)').matches;
@@ -81,7 +139,14 @@ export default function App() {
     return () => window.removeEventListener('resize', checkOrientation);
   }, []);
 
-  // Initialize Three.js WebGL Arena Engine & Procedural Web Audio once
+  const persistProgress = useCallback((next: PlayerProgress) => {
+    try {
+      localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage errors
+    }
+  }, []);
+
   useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
@@ -92,9 +157,22 @@ export default function App() {
 
     let engine: ArenaEngine | null = null;
     try {
-      engine = new ArenaEngine(container, sound, settings, (snapshot) => {
-        setHud(snapshot);
-      });
+      engine = new ArenaEngine(
+        container,
+        sound,
+        settings,
+        progress.equippedWeapon,
+        (snapshot) => {
+          setHud(snapshot);
+        },
+        (earned) => {
+          setProgress((prev) => {
+            const next = { ...prev, credits: prev.credits + earned };
+            persistProgress(next);
+            return next;
+          });
+        },
+      );
       engineRef.current = engine;
     } catch (err) {
       setWebglError(err instanceof Error ? err.message : 'WebGL initialization failed.');
@@ -120,7 +198,41 @@ export default function App() {
     }
   }, []);
 
-  const handleTapToPlay = useCallback(async () => {
+  const handleSelectMap = useCallback(
+    (mapId: MapId) => {
+      handleUpdateSettings({ ...settings, selectedMap: mapId });
+    },
+    [handleUpdateSettings, settings],
+  );
+
+  const handleBuyOrEquipWeapon = useCallback(
+    (weaponId: WeaponId) => {
+      soundRef.current?.unlock();
+      const spec = WEAPON_CATALOG[weaponId];
+      setProgress((prev) => {
+        const owned = prev.unlockedWeapons.includes(weaponId);
+        if (owned) {
+          const next: PlayerProgress = { ...prev, equippedWeapon: weaponId };
+          persistProgress(next);
+          engineRef.current?.setWeapon(weaponId);
+          return next;
+        }
+        if (prev.credits < spec.price) return prev;
+        soundRef.current?.playStorePurchase();
+        const next: PlayerProgress = {
+          credits: prev.credits - spec.price,
+          unlockedWeapons: [...prev.unlockedWeapons, weaponId],
+          equippedWeapon: weaponId,
+        };
+        persistProgress(next);
+        engineRef.current?.setWeapon(weaponId);
+        return next;
+      });
+    },
+    [persistProgress],
+  );
+
+  const handleDeploy = useCallback(async () => {
     soundRef.current?.unlock();
     try {
       if (document.documentElement.requestFullscreen && !document.fullscreenElement) {
@@ -133,9 +245,13 @@ export default function App() {
         await orientation.lock('landscape');
       }
     } catch {
-      // Fullscreen / orientation lock may be restricted in desktop iframes
+      // Fullscreen / orientation lock may be restricted
     }
     engineRef.current?.startNewGame();
+  }, []);
+
+  const handleReturnHome = useCallback(() => {
+    engineRef.current?.returnHome();
   }, []);
 
   const handleTouchInput = useCallback((partial: Partial<TouchInputState>) => {
@@ -146,9 +262,13 @@ export default function App() {
     engineRef.current?.applyLookDelta(dx, dy);
   }, []);
 
+  const handleLoadingComplete = useCallback(() => {
+    engineRef.current?.finishLoading();
+  }, []);
+
   return (
     <div className="relative h-[100dvh] w-screen overflow-hidden bg-[#0b0f14]">
-      {/* Dedicated isolated WebGL canvas container */}
+      {/* Isolated WebGL Canvas */}
       <div ref={mountRef} className="fixed inset-0 h-full w-full" />
 
       {webglError && (
@@ -160,27 +280,38 @@ export default function App() {
         </div>
       )}
 
-      {/* Start Screen Overlay */}
-      {!webglError && hud.phase === 'start' && (
-        <StartOverlay
+      {/* Badass Tactical Pre-Launch Loading Screen */}
+      {!webglError && hud.phase === 'loading' && (
+        <LoadingScreen onComplete={handleLoadingComplete} />
+      )}
+
+      {/* Main Home Lobby (Map Select, Graphics Quality & Weapon Store) */}
+      {!webglError && hud.phase === 'home' && (
+        <HomeLobby
           settings={settings}
+          progress={progress}
           onUpdateSettings={handleUpdateSettings}
-          onStart={handleTapToPlay}
+          onSelectMap={handleSelectMap}
+          onBuyOrEquipWeapon={handleBuyOrEquipWeapon}
+          onDeploy={handleDeploy}
         />
       )}
 
-      {/* Ultra-Clean In-Game Mobile & Desktop HUD */}
+      {/* In-Game HUD */}
       {hud.phase === 'playing' && (
         <GameHud
           hud={hud}
+          credits={progress.credits}
           showTouchControls={settings.showTouchControls}
           onPause={() => engineRef.current?.pauseGame()}
+          onHome={handleReturnHome}
           onTouchInput={handleTouchInput}
           onLookDelta={handleLookDelta}
           onJump={() => engineRef.current?.triggerJump()}
           onReload={() => engineRef.current?.triggerReload()}
           onToggleAds={() => engineRef.current?.toggleAds()}
           onToggleCrouch={() => engineRef.current?.toggleCrouch()}
+          onDoorInteract={() => engineRef.current?.triggerDoorInteract()}
         />
       )}
 
@@ -191,9 +322,9 @@ export default function App() {
         onUpdateSettings={handleUpdateSettings}
         onResume={() => engineRef.current?.resumeGame()}
         onRestart={() => engineRef.current?.startNewGame()}
+        onHome={handleReturnHome}
       />
 
-      {/* Non-blocking subtle landscape nudge for portrait phones */}
       {isPortraitMobile && (
         <div className="pointer-events-none fixed bottom-2 left-1/2 z-40 -translate-x-1/2 rounded-md border border-white/15 bg-slate-950/85 px-3 py-1 text-[11px] font-medium text-cyan-200">
           Rotate device to landscape for full tactical view

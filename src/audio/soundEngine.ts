@@ -1,11 +1,10 @@
-// Zero-dependency procedural Web Audio API synthwave soundtrack & upgraded tactical SFX engine
+import { WeaponId } from '../types/game';
 
 type ImpactSurface = 'concrete' | 'metal' | 'shield' | 'flesh';
 
 const BPM = 118;
-const STEP_SEC = 60 / BPM / 4; // 16th note duration
+const STEP_SEC = 60 / BPM / 4;
 
-// Minor sci-fi progression root frequencies (Hz): A1, F1, C2, G1
 const PROGRESSION_ROOTS = [55.0, 43.65, 65.41, 49.0];
 const PROGRESSION_CHORDS = [
   [12, 15, 19, 24],
@@ -76,7 +75,7 @@ export class SoundEngine {
       this.sfxGain.gain.value = 0.92;
 
       this.sfxPunch = this.ctx.createWaveShaper();
-      this.sfxPunch.curve = makeSoftClipCurve(18);
+      this.sfxPunch.curve = makeSoftClipCurve(20);
       this.sfxPunch.oversample = '2x';
 
       this.musicFilter.connect(this.musicGain);
@@ -309,95 +308,99 @@ export class SoundEngine {
     src.stop(time + 0.05);
   }
 
-  // --- Upgraded Tactical Bullet & Weapon SFX ---
+  // --- Weapon-specific Gunfire Signatures ---
 
-  public playSuppressedShot(): void {
+  public playWeaponShot(weaponId: WeaponId = 'ar7x'): void {
     if (!this.ctx || !this.sfxGain || !this.sfxPunch || !this.noiseBuffer || this.muted) return;
     const t = this.ctx.currentTime;
-    const pitchJitter = 0.97 + Math.random() * 0.06;
+    const jitter = 0.96 + Math.random() * 0.08;
 
-    // 1. Deep tight chest punch transient (routed through soft-clip punch shaper)
+    const isShotgun = weaponId === 'valkyrie';
+    const isHeavy = weaponId === 'havoc';
+    const isSmg = weaponId === 'viper';
+
+    // 1. Sub-chest punch
     const punch = this.ctx.createOscillator();
     const punchGain = this.ctx.createGain();
-    punch.type = 'triangle';
-    punch.frequency.setValueAtTime(275 * pitchJitter, t);
-    punch.frequency.exponentialRampToValueAtTime(42, t + 0.075);
-    punchGain.gain.setValueAtTime(0.75, t);
-    punchGain.gain.exponentialRampToValueAtTime(0.001, t + 0.09);
+    punch.type = isShotgun || isHeavy ? 'sawtooth' : 'triangle';
+    const startFreq = isShotgun ? 190 : isHeavy ? 235 : isSmg ? 310 : 275;
+    const endFreq = isShotgun ? 34 : isHeavy ? 38 : 44;
+    const punchDur = isShotgun ? 0.16 : isHeavy ? 0.1 : 0.075;
+    punch.frequency.setValueAtTime(startFreq * jitter, t);
+    punch.frequency.exponentialRampToValueAtTime(endFreq, t + punchDur);
+    punchGain.gain.setValueAtTime(isShotgun ? 0.92 : isHeavy ? 0.82 : 0.72, t);
+    punchGain.gain.exponentialRampToValueAtTime(0.001, t + punchDur + 0.02);
     punch.connect(punchGain);
     punchGain.connect(this.sfxPunch);
     punch.start(t);
-    punch.stop(t + 0.095);
+    punch.stop(t + punchDur + 0.03);
 
-    // 2. Supersonic suppressed gas crack + baffle sweep
+    // 2. Gas discharge crack
     const gas = this.ctx.createBufferSource();
     gas.buffer = this.noiseBuffer;
     const bp = this.ctx.createBiquadFilter();
     bp.type = 'bandpass';
-    bp.frequency.setValueAtTime(2400 * pitchJitter, t);
-    bp.frequency.exponentialRampToValueAtTime(680, t + 0.065);
-    bp.Q.value = 1.35;
+    bp.frequency.setValueAtTime((isShotgun ? 1600 : isSmg ? 2800 : 2300) * jitter, t);
+    bp.frequency.exponentialRampToValueAtTime(isShotgun ? 420 : 680, t + (isShotgun ? 0.18 : 0.07));
+    bp.Q.value = isShotgun ? 0.9 : 1.35;
     const gasGain = this.ctx.createGain();
-    gasGain.gain.setValueAtTime(0.68, t);
-    gasGain.gain.exponentialRampToValueAtTime(0.001, t + 0.085);
+    gasGain.gain.setValueAtTime(isShotgun ? 0.95 : 0.68, t);
+    gasGain.gain.exponentialRampToValueAtTime(0.001, t + (isShotgun ? 0.22 : 0.09));
     gas.connect(bp);
     bp.connect(gasGain);
     gasGain.connect(this.sfxPunch);
     gas.start(t);
-    gas.stop(t + 0.09);
+    gas.stop(t + (isShotgun ? 0.23 : 0.095));
 
-    // 3. Crisp high-frequency air release & atrium tail
+    // 3. Air tail
     const air = this.ctx.createBufferSource();
     air.buffer = this.noiseBuffer;
     const hp = this.ctx.createBiquadFilter();
     hp.type = 'highpass';
-    hp.frequency.setValueAtTime(3400, t);
+    hp.frequency.setValueAtTime(isShotgun ? 2400 : 3400, t);
     const airGain = this.ctx.createGain();
-    airGain.gain.setValueAtTime(0.24, t);
-    airGain.gain.exponentialRampToValueAtTime(0.001, t + 0.11);
+    airGain.gain.setValueAtTime(isShotgun ? 0.42 : 0.24, t);
+    airGain.gain.exponentialRampToValueAtTime(0.001, t + (isShotgun ? 0.24 : 0.11));
     air.connect(hp);
     hp.connect(airGain);
     airGain.connect(this.sfxGain);
     air.start(t);
-    air.stop(t + 0.12);
+    air.stop(t + (isShotgun ? 0.25 : 0.12));
 
-    // 4. Precision titanium bolt-carrier cycle snap
+    // 4. Bolt / pump mechanical snap
     const bolt = this.ctx.createOscillator();
     const boltGain = this.ctx.createGain();
     bolt.type = 'square';
-    bolt.frequency.setValueAtTime(3850 * pitchJitter, t + 0.01);
-    bolt.frequency.exponentialRampToValueAtTime(1180, t + 0.032);
-    boltGain.gain.setValueAtTime(0.11, t + 0.01);
-    boltGain.gain.exponentialRampToValueAtTime(0.001, t + 0.038);
+    bolt.frequency.setValueAtTime((isShotgun ? 2200 : 3800) * jitter, t + 0.012);
+    bolt.frequency.exponentialRampToValueAtTime(950, t + 0.04);
+    boltGain.gain.setValueAtTime(0.11, t + 0.012);
+    boltGain.gain.exponentialRampToValueAtTime(0.001, t + 0.045);
     bolt.connect(boltGain);
     boltGain.connect(this.sfxGain);
-    bolt.start(t + 0.01);
-    bolt.stop(t + 0.042);
+    bolt.start(t + 0.012);
+    bolt.stop(t + 0.05);
 
-    // 5. Subtle delayed brass casing clink on concrete
-    const clinkDelay = 0.18 + Math.random() * 0.05;
+    // 5. Shell casing clink
+    const clinkDelay = isShotgun ? 0.25 : 0.18 + Math.random() * 0.05;
     const clink = this.ctx.createOscillator();
     const clinkGain = this.ctx.createGain();
     clink.type = 'sine';
-    clink.frequency.setValueAtTime(5100 + Math.random() * 900, t + clinkDelay);
+    clink.frequency.setValueAtTime((isShotgun ? 3400 : 5100) + Math.random() * 700, t + clinkDelay);
     clinkGain.gain.setValueAtTime(0.045, t + clinkDelay);
-    clinkGain.gain.exponentialRampToValueAtTime(0.001, t + clinkDelay + 0.045);
+    clinkGain.gain.exponentialRampToValueAtTime(0.001, t + clinkDelay + 0.048);
     clink.connect(clinkGain);
     clinkGain.connect(this.sfxGain);
     clink.start(t + clinkDelay);
-    clink.stop(t + clinkDelay + 0.05);
+    clink.stop(t + clinkDelay + 0.055);
   }
 
   public playReloadSequence(): void {
     if (!this.ctx || !this.sfxGain || !this.noiseBuffer || this.muted) return;
     const t = this.ctx.currentTime;
-
     this.playMetallicClick(t, 1550, 0.25);
     this.playSlideFriction(t + 0.06, 0.18, 950);
-
     this.playMetallicClick(t + 0.58, 240, 0.4);
     this.playMetallicClick(t + 0.61, 1920, 0.24);
-
     this.playMetallicClick(t + 1.04, 2550, 0.26);
     this.playMetallicClick(t + 1.16, 2050, 0.32);
   }
@@ -553,6 +556,49 @@ export class SoundEngine {
       sh.start(t);
       sh.stop(t + 0.32);
     }
+  }
+
+  public playDoorToggle(opening: boolean): void {
+    if (!this.ctx || !this.sfxGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    this.playMetallicClick(t, opening ? 1200 : 880, 0.24);
+    const osc = this.ctx.createOscillator();
+    const g = this.ctx.createGain();
+    osc.type = 'triangle';
+    osc.frequency.setValueAtTime(opening ? 130 : 210, t + 0.03);
+    osc.frequency.exponentialRampToValueAtTime(opening ? 240 : 95, t + 0.24);
+    g.gain.setValueAtTime(0.18, t + 0.03);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.26);
+    osc.connect(g);
+    g.connect(this.sfxGain);
+    osc.start(t + 0.03);
+    osc.stop(t + 0.28);
+  }
+
+  public playMedkitHeal(): void {
+    if (!this.ctx || !this.sfxGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    [523.25, 659.25, 783.99, 1046.5].forEach((freq, i) => {
+      if (!this.ctx || !this.sfxGain) return;
+      const osc = this.ctx.createOscillator();
+      const g = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, t + i * 0.055);
+      g.gain.setValueAtTime(0.001, t + i * 0.055);
+      g.gain.linearRampToValueAtTime(0.18, t + i * 0.055 + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.001, t + i * 0.055 + 0.2);
+      osc.connect(g);
+      g.connect(this.sfxGain);
+      osc.start(t + i * 0.055);
+      osc.stop(t + i * 0.055 + 0.22);
+    });
+  }
+
+  public playStorePurchase(): void {
+    if (!this.ctx || !this.sfxGain || this.muted) return;
+    const t = this.ctx.currentTime;
+    this.playMetallicClick(t, 1650, 0.22);
+    this.playMetallicClick(t + 0.07, 2200, 0.24);
   }
 
   public playWaveCue(kind: 'start' | 'clear'): void {

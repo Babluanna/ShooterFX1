@@ -1,10 +1,19 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { SoundEngine } from '../audio/soundEngine';
-import { GamePhase, GameSettings, HudSnapshot, TouchInputState } from '../types/game';
-import { ArenaBuildResult, buildArena, ObstacleBox } from './arenaBuilder';
+import {
+  GamePhase,
+  GameSettings,
+  GraphicsQuality,
+  HudSnapshot,
+  MapId,
+  TouchInputState,
+  WeaponId,
+} from '../types/game';
+import { ArenaBuildResult, buildMap, DoorEntity, ObstacleBox } from './arenaBuilder';
 import { createEnemyRig, createWeaponRig, EnemyRig, WeaponRig } from './models';
 import { createProceduralTextures, ProceduralTextures } from './textures';
+import { WEAPON_CATALOG } from './weapons';
 
 // Scratch objects pre-allocated outside the render loop (zero GC)
 const _v1 = new THREE.Vector3();
@@ -60,9 +69,6 @@ interface ShellCasing {
 }
 
 const TOTAL_WAVES = 10;
-const MAG_SIZE = 30;
-const RELOAD_DURATION = 1.4;
-const FIRE_INTERVAL = 0.095;
 const STAND_EYE_Y = 1.65;
 const CROUCH_EYE_Y = 1.05;
 const PLAYER_RADIUS = 0.48;
@@ -86,11 +92,15 @@ export class ArenaEngine {
   private container: HTMLElement;
   private sound: SoundEngine;
   private onHudUpdate: (hud: HudSnapshot) => void;
+  private onCreditsEarned: (amount: number) => void;
 
   private isSoftwareGl: boolean;
   private renderer: THREE.WebGLRenderer;
   private scene: THREE.Scene;
   private camera: THREE.PerspectiveCamera;
+  private hemiLight: THREE.HemisphereLight;
+  private keyLight: THREE.DirectionalLight;
+  private rimLight: THREE.DirectionalLight;
   private textures: ProceduralTextures;
   private arena: ArenaBuildResult;
   private weapon: WeaponRig;
@@ -100,14 +110,11 @@ export class ArenaEngine {
   private disposed = false;
   private lastTimestamp = 0;
 
-  private phase: GamePhase = 'start';
-  private settings: GameSettings = {
-    sensitivity: 1.0,
-    muted: false,
-    showTouchControls: true,
-  };
+  private phase: GamePhase = 'loading';
+  private settings: GameSettings;
+  private weaponId: WeaponId;
 
-  private playerPos = new THREE.Vector3(0, STAND_EYE_Y, 16.5);
+  private playerPos = new THREE.Vector3(0, STAND_EYE_Y, 18.0);
   private playerVelY = 0;
   private isGrounded = true;
   private yaw = 0;
@@ -119,8 +126,7 @@ export class ArenaEngine {
   private maxShield = 100;
   private timeSinceHit = 10;
 
-  private ammoInMag = MAG_SIZE;
-  private ammoReserve = 90;
+  private ammoInMag = 30;
   private isReloading = false;
   private reloadTimer = 0;
   private fireCooldown = 0;
@@ -141,11 +147,14 @@ export class ArenaEngine {
   private nextEnemyId = 1;
   private kills = 0;
   private headshots = 0;
+  private creditsEarnedRun = 0;
 
   private crosshairSpread = 0;
   private hitMarkerTimer = 0;
   private hitMarkerCrit = false;
   private damageFlashTimer = 0;
+  private healFlashTimer = 0;
+  private nearbyDoor: DoorEntity | null = null;
   private cameraShake = 0;
   private hitstopTimer = 0;
   private hudSyncTimer = 0;
@@ -181,26 +190,27 @@ export class ArenaEngine {
     container: HTMLElement,
     sound: SoundEngine,
     initialSettings: GameSettings,
+    initialWeaponId: WeaponId,
     onHudUpdate: (hud: HudSnapshot) => void,
+    onCreditsEarned: (amount: number) => void,
   ) {
     this.container = container;
     this.sound = sound;
     this.settings = { ...initialSettings };
+    this.weaponId = initialWeaponId;
+    this.ammoInMag = WEAPON_CATALOG[initialWeaponId].magSize;
     this.onHudUpdate = onHudUpdate;
+    this.onCreditsEarned = onCreditsEarned;
 
     this.isSoftwareGl = detectSoftwareGl();
 
     this.renderer = new THREE.WebGLRenderer({
-      antialias: !this.isSoftwareGl,
+      antialias: !this.isSoftwareGl && initialSettings.graphics !== 'low',
       powerPreference: 'high-performance',
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.15;
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
-    );
-    this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.setSize(
       container.clientWidth || window.innerWidth,
@@ -213,13 +223,10 @@ export class ArenaEngine {
     container.appendChild(this.renderer.domElement);
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color(0x1b232d);
-    this.scene.fog = new THREE.FogExp2(0x1b232d, 0.013);
-
     const aspect =
       (container.clientWidth || window.innerWidth) /
       Math.max(1, container.clientHeight || window.innerHeight);
-    this.camera = new THREE.PerspectiveCamera(72, aspect, 0.06, 120);
+    this.camera = new THREE.PerspectiveCamera(72, aspect, 0.06, 125);
     this.scene.add(this.camera);
 
     const pmrem = new THREE.PMREMGenerator(this.renderer);
@@ -229,42 +236,40 @@ export class ArenaEngine {
     roomEnv.dispose();
     pmrem.dispose();
 
-    const hemi = new THREE.HemisphereLight(0xd4ecff, 0x2a333f, 1.2);
-    this.scene.add(hemi);
+    this.hemiLight = new THREE.HemisphereLight(0xd4ecff, 0x2a333f, 1.2);
+    this.scene.add(this.hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xfff2de, 2.35);
-    keyLight.position.set(10, 22, 12);
-    keyLight.castShadow = !this.isSoftwareGl;
-    keyLight.shadow.mapSize.width = 2048;
-    keyLight.shadow.mapSize.height = 2048;
-    keyLight.shadow.camera.near = 2;
-    keyLight.shadow.camera.far = 58;
-    keyLight.shadow.camera.left = -24;
-    keyLight.shadow.camera.right = 24;
-    keyLight.shadow.camera.top = 24;
-    keyLight.shadow.camera.bottom = -24;
-    keyLight.shadow.bias = -0.0005;
-    keyLight.shadow.normalBias = 0.02;
-    this.scene.add(keyLight);
+    this.keyLight = new THREE.DirectionalLight(0xfff2de, 2.35);
+    this.keyLight.position.set(10, 22, 12);
+    this.keyLight.shadow.camera.near = 2;
+    this.keyLight.shadow.camera.far = 62;
+    this.keyLight.shadow.camera.left = -25;
+    this.keyLight.shadow.camera.right = 25;
+    this.keyLight.shadow.camera.top = 25;
+    this.keyLight.shadow.camera.bottom = -25;
+    this.keyLight.shadow.bias = -0.0005;
+    this.keyLight.shadow.normalBias = 0.02;
+    this.scene.add(this.keyLight);
 
-    const rimLight = new THREE.DirectionalLight(0x38bdf8, 0.78);
-    rimLight.position.set(-14, 10, -22);
-    this.scene.add(rimLight);
+    this.rimLight = new THREE.DirectionalLight(0x38bdf8, 0.78);
+    this.rimLight.position.set(-14, 10, -22);
+    this.scene.add(this.rimLight);
 
     const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
     this.textures = createProceduralTextures(maxAniso);
-    this.arena = buildArena(this.textures);
+    this.arena = buildMap(initialSettings.selectedMap, this.textures);
     this.scene.add(this.arena.group);
+    this.applyMapLighting();
 
-    this.weapon = createWeaponRig(this.textures);
+    this.weapon = createWeaponRig(initialWeaponId, this.textures);
     this.weapon.root.position.set(0.24, -0.22, -0.34);
     this.camera.add(this.weapon.root);
 
     // Pooled Tracers
-    this.tracerGeo = new THREE.BoxGeometry(0.026, 0.026, 1.2);
+    this.tracerGeo = new THREE.BoxGeometry(0.026, 0.026, 1.25);
     this.playerTracerMat = new THREE.MeshBasicMaterial({ color: 0x67e8f9 });
     this.enemyTracerMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
-    for (let i = 0; i < 24; i++) {
+    for (let i = 0; i < 30; i++) {
       const m = new THREE.Mesh(this.tracerGeo, this.playerTracerMat);
       m.visible = false;
       this.scene.add(m);
@@ -281,7 +286,7 @@ export class ArenaEngine {
     this.sparkGeo = new THREE.BoxGeometry(0.055, 0.055, 0.055);
     this.sparkCyanMat = new THREE.MeshBasicMaterial({ color: 0x38bdf8 });
     this.sparkAmberMat = new THREE.MeshBasicMaterial({ color: 0xfbbf24 });
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 48; i++) {
       const m = new THREE.Mesh(this.sparkGeo, this.sparkAmberMat);
       m.visible = false;
       this.scene.add(m);
@@ -314,6 +319,8 @@ export class ArenaEngine {
       });
     }
 
+    this.applyGraphicsQuality(initialSettings.graphics);
+
     if (!this.isSoftwareGl) {
       this.renderer.compile(this.scene, this.camera);
     }
@@ -322,6 +329,70 @@ export class ArenaEngine {
     this.emitHud();
     this.lastTimestamp = performance.now();
     this.scheduleNextTick();
+  }
+
+  private applyMapLighting(): void {
+    const l = this.arena.lighting;
+    this.scene.background = new THREE.Color(l.backgroundHex);
+    this.scene.fog = new THREE.FogExp2(l.fogHex, l.fogDensity);
+    this.hemiLight.color.setHex(l.hemiSky);
+    this.hemiLight.groundColor.setHex(l.hemiGround);
+    this.hemiLight.intensity = l.hemiIntensity;
+    this.keyLight.color.setHex(l.keyColor);
+    this.keyLight.intensity = l.keyIntensity;
+    this.rimLight.color.setHex(l.rimColor);
+    this.rimLight.intensity = l.rimIntensity;
+  }
+
+  private applyGraphicsQuality(quality: GraphicsQuality): void {
+    this.settings.graphics = quality;
+    const dpr = window.devicePixelRatio || 1;
+    if (this.isSoftwareGl) {
+      this.renderer.setPixelRatio(1);
+      this.renderer.shadowMap.enabled = false;
+      this.keyLight.castShadow = false;
+      this.arena.dustMotes.visible = false;
+      return;
+    }
+
+    if (quality === 'low') {
+      this.renderer.setPixelRatio(1);
+      this.renderer.shadowMap.enabled = false;
+      this.keyLight.castShadow = false;
+      this.renderer.toneMappingExposure = 1.08;
+      this.arena.dustMotes.visible = false;
+    } else if (quality === 'medium') {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.25));
+      this.renderer.shadowMap.enabled = true;
+      this.keyLight.castShadow = true;
+      this.setShadowMapSize(1024);
+      this.renderer.toneMappingExposure = 1.12;
+      this.arena.dustMotes.visible = true;
+    } else if (quality === 'high') {
+      this.renderer.setPixelRatio(Math.min(dpr, 1.65));
+      this.renderer.shadowMap.enabled = true;
+      this.keyLight.castShadow = true;
+      this.setShadowMapSize(2048);
+      this.renderer.toneMappingExposure = 1.16;
+      this.arena.dustMotes.visible = true;
+    } else {
+      // Ultra
+      this.renderer.setPixelRatio(Math.min(dpr, 2));
+      this.renderer.shadowMap.enabled = true;
+      this.keyLight.castShadow = true;
+      this.setShadowMapSize(2048);
+      this.renderer.toneMappingExposure = 1.24;
+      this.arena.dustMotes.visible = true;
+    }
+  }
+
+  private setShadowMapSize(size: number): void {
+    if (this.keyLight.shadow.mapSize.width !== size) {
+      this.keyLight.shadow.mapSize.width = size;
+      this.keyLight.shadow.mapSize.height = size;
+      this.keyLight.shadow.map?.dispose();
+      this.keyLight.shadow.map = null;
+    }
   }
 
   private bindEvents(): void {
@@ -361,9 +432,7 @@ export class ArenaEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h);
-    this.renderer.setPixelRatio(
-      this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2),
-    );
+    this.applyGraphicsQuality(this.settings.graphics);
   };
 
   private onContextMenu = (e: MouseEvent): void => {
@@ -409,6 +478,8 @@ export class ArenaEngine {
       this.triggerJump();
     } else if (e.code === 'KeyR') {
       this.triggerReload();
+    } else if (e.code === 'KeyE') {
+      this.triggerDoorInteract();
     } else if (e.code === 'KeyC' || e.code === 'ControlLeft') {
       this.touchCrouchToggle = !this.touchCrouchToggle;
     }
@@ -454,9 +525,52 @@ export class ArenaEngine {
     }
   }
 
+  public finishLoading(): void {
+    if (this.phase === 'loading') {
+      this.phase = 'home';
+      this.emitHud();
+    }
+  }
+
+  public loadMap(mapId: MapId): void {
+    if (this.arena.mapId === mapId) return;
+    this.scene.remove(this.arena.group);
+    this.arena.dispose();
+    this.arena = buildMap(mapId, this.textures);
+    this.scene.add(this.arena.group);
+    this.applyMapLighting();
+    this.applyGraphicsQuality(this.settings.graphics);
+    if (!this.isSoftwareGl) {
+      this.renderer.compile(this.scene, this.camera);
+    }
+    this.emitHud();
+  }
+
+  public setWeapon(weaponId: WeaponId): void {
+    if (this.weaponId === weaponId) return;
+    this.weaponId = weaponId;
+    this.camera.remove(this.weapon.root);
+    this.weapon.dispose();
+    this.weapon = createWeaponRig(weaponId, this.textures);
+    this.weapon.root.position.set(0.24, -0.22, -0.34);
+    this.camera.add(this.weapon.root);
+    this.ammoInMag = WEAPON_CATALOG[weaponId].magSize;
+    this.isReloading = false;
+    this.reloadTimer = 0;
+    this.emitHud();
+  }
+
   public updateSettings(next: GameSettings): void {
+    const prevMap = this.settings.selectedMap;
+    const prevGraphics = this.settings.graphics;
     this.settings = { ...next };
     this.sound.setMuted(next.muted);
+    if (next.selectedMap !== prevMap) {
+      this.loadMap(next.selectedMap);
+    }
+    if (next.graphics !== prevGraphics) {
+      this.applyGraphicsQuality(next.graphics);
+    }
   }
 
   public setTouchInput(partial: Partial<TouchInputState>): void {
@@ -485,12 +599,22 @@ export class ArenaEngine {
 
   public triggerReload(): void {
     if (this.phase !== 'playing') return;
-    if (this.isReloading || this.ammoInMag >= MAG_SIZE || this.ammoReserve <= 0) return;
+    const spec = WEAPON_CATALOG[this.weaponId];
+    if (this.isReloading || this.ammoInMag >= spec.magSize) return;
     this.isReloading = true;
-    this.reloadTimer = RELOAD_DURATION;
+    this.reloadTimer = spec.reloadDuration;
     this.touchAdsToggle = false;
     this.mouseAds = false;
     this.sound.playReloadSequence();
+    this.emitHud();
+  }
+
+  public triggerDoorInteract(): void {
+    if (this.phase !== 'playing' || !this.nearbyDoor) return;
+    const door = this.nearbyDoor;
+    door.isOpen = !door.isOpen;
+    door.targetAngle = door.isOpen ? door.openAngle : 0;
+    this.sound.playDoorToggle(door.isOpen);
     this.emitHud();
   }
 
@@ -508,7 +632,9 @@ export class ArenaEngine {
 
   public startNewGame(): void {
     this.clearEnemies();
-    this.playerPos.set(0, STAND_EYE_Y, 16.5);
+    this.resetDoorsAndMedkits();
+
+    this.playerPos.copy(this.arena.playerSpawn);
     this.playerVelY = 0;
     this.isGrounded = true;
     this.yaw = 0;
@@ -516,10 +642,9 @@ export class ArenaEngine {
     this.eyeY = STAND_EYE_Y;
 
     this.hp = this.maxHp;
-    this.shield = 85;
+    this.shield = 100;
     this.timeSinceHit = 10;
-    this.ammoInMag = MAG_SIZE;
-    this.ammoReserve = 90;
+    this.ammoInMag = WEAPON_CATALOG[this.weaponId].magSize;
     this.isReloading = false;
     this.reloadTimer = 0;
     this.fireCooldown = 0;
@@ -535,15 +660,53 @@ export class ArenaEngine {
     this.wave = 1;
     this.kills = 0;
     this.headshots = 0;
+    this.creditsEarnedRun = 0;
     this.totalElapsedSec = 0;
     this.hitMarkerTimer = 0;
     this.damageFlashTimer = 0;
+    this.healFlashTimer = 0;
+    this.nearbyDoor = null;
 
     this.phase = 'playing';
     this.sound.startMusic();
     this.beginWave(1);
     this.requestPointerLockSafe();
     this.emitHud();
+  }
+
+  public returnHome(): void {
+    this.clearEnemies();
+    this.resetDoorsAndMedkits();
+    this.phase = 'home';
+    this.keys = {};
+    this.mouseFiring = false;
+    this.mouseAds = false;
+    this.touchInput.firing = false;
+    this.touchInput.moveX = 0;
+    this.touchInput.moveY = 0;
+    this.sound.setCombatIntensity(0.2);
+    if (document.pointerLockElement) {
+      document.exitPointerLock?.();
+    }
+    this.emitHud();
+  }
+
+  private resetDoorsAndMedkits(): void {
+    for (const d of this.arena.doors) {
+      d.isOpen = false;
+      d.angle = 0;
+      d.targetAngle = 0;
+      d.pivot.rotation.y = 0;
+      d.closedBox.disabled = false;
+      for (const m of d.meshes) {
+        m.userData.doorPassThrough = false;
+      }
+    }
+    for (const mk of this.arena.medkits) {
+      mk.active = true;
+      mk.respawnTimer = 0;
+      mk.group.visible = true;
+    }
   }
 
   public pauseGame(): void {
@@ -592,7 +755,7 @@ export class ArenaEngine {
     const variant: 'trooper' | 'enforcer' = isEnforcer ? 'enforcer' : 'trooper';
     const rig = createEnemyRig(variant, this.textures);
     rig.root.position.copy(spawn);
-    rig.root.position.x += (Math.random() - 0.5) * 1.4;
+    rig.root.position.x += (Math.random() - 0.5) * 1.2;
 
     const enemyId = this.nextEnemyId++;
     rig.root.traverse((obj) => {
@@ -602,9 +765,9 @@ export class ArenaEngine {
 
     const cover =
       this.arena.coverPositions[Math.floor(Math.random() * this.arena.coverPositions.length)].clone();
-    cover.x += (Math.random() - 0.5) * 1.6;
+    cover.x += (Math.random() - 0.5) * 1.4;
 
-    const baseHp = variant === 'enforcer' ? 115 : 70;
+    const baseHp = variant === 'enforcer' ? 120 : 75;
     const scaledHp = Math.round(baseHp + this.wave * 6);
 
     this.enemies.push({
@@ -616,7 +779,7 @@ export class ArenaEngine {
       alive: true,
       deathTimer: 0,
       hitFlashTimer: 0,
-      speed: variant === 'enforcer' ? 2.8 + this.wave * 0.08 : 3.5 + this.wave * 0.1,
+      speed: variant === 'enforcer' ? 2.9 + this.wave * 0.08 : 3.6 + this.wave * 0.1,
       state: 'advance',
       strafeDir: Math.random() < 0.5 ? -1 : 1,
       strafeTimer: 1.4 + Math.random() * 1.6,
@@ -682,11 +845,11 @@ export class ArenaEngine {
     this.lastTimestamp = now;
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
 
-    // Subtle atmospheric dust drift in skylight shafts
     this.arena.dustMotes.rotation.y += dt * 0.018;
 
-    if (this.phase === 'start') {
-      this.updateStartCamera(now / 1000);
+    if (this.phase === 'loading' || this.phase === 'home') {
+      this.updateHomeCamera(now / 1000);
+      this.updateMedkits(dt, false);
     } else if (this.phase === 'playing') {
       if (this.hitstopTimer > 0) {
         this.hitstopTimer = Math.max(0, this.hitstopTimer - dt);
@@ -703,15 +866,75 @@ export class ArenaEngine {
     this.scheduleNextTick();
   }
 
-  private updateStartCamera(elapsed: number): void {
-    const angle = Math.sin(elapsed * 0.22) * 0.28;
-    this.camera.position.set(Math.sin(elapsed * 0.18) * 3.8, 2.2, 16.0);
-    _euler.set(-0.04, angle, 0, 'YXZ');
+  private updateHomeCamera(elapsed: number): void {
+    const angle = Math.sin(elapsed * 0.22) * 0.34;
+    this.camera.position.set(Math.sin(elapsed * 0.16) * 4.5, 2.5, 16.5);
+    _euler.set(-0.05, angle, 0, 'YXZ');
     this.camera.quaternion.setFromEuler(_euler);
     this.weapon.root.visible = false;
   }
 
+  private updateDoors(dt: number): void {
+    let closestDoor: DoorEntity | null = null;
+    let closestDist = 3.2;
+
+    for (const d of this.arena.doors) {
+      d.angle = THREE.MathUtils.damp(d.angle, d.targetAngle, 10, dt);
+      d.pivot.rotation.y = d.angle;
+      const isPassable = Math.abs(d.angle) > 0.65;
+      d.closedBox.disabled = isPassable;
+      for (const m of d.meshes) {
+        m.userData.doorPassThrough = isPassable;
+      }
+
+      const dist = Math.hypot(
+        this.playerPos.x - d.triggerPos.x,
+        this.playerPos.z - d.triggerPos.z,
+      );
+      if (dist < closestDist) {
+        closestDist = dist;
+        closestDoor = d;
+      }
+    }
+    this.nearbyDoor = closestDoor;
+  }
+
+  private updateMedkits(dt: number, allowPickup: boolean): void {
+    const t = performance.now() * 0.0025;
+    for (const mk of this.arena.medkits) {
+      if (!mk.active) {
+        mk.respawnTimer -= dt;
+        if (mk.respawnTimer <= 0) {
+          mk.active = true;
+          mk.group.visible = true;
+        }
+        continue;
+      }
+
+      mk.boxMesh.rotation.y = t;
+      mk.boxMesh.position.y = 0.35 + Math.sin(t * 2) * 0.06;
+
+      if (allowPickup && (this.hp < this.maxHp || this.shield < this.maxShield)) {
+        const dist = Math.hypot(
+          this.playerPos.x - mk.position.x,
+          this.playerPos.z - mk.position.z,
+        );
+        if (dist < 1.65) {
+          mk.active = false;
+          mk.respawnTimer = 20;
+          mk.group.visible = false;
+          this.hp = Math.min(this.maxHp, this.hp + 45);
+          this.shield = Math.min(this.maxShield, this.shield + 25);
+          this.healFlashTimer = 0.45;
+          this.sound.playMedkitHeal();
+          this.emitHud();
+        }
+      }
+    }
+  }
+
   private updatePlaying(dt: number): void {
+    const spec = WEAPON_CATALOG[this.weaponId];
     this.weapon.root.visible = true;
     this.totalElapsedSec += dt;
     this.waveElapsedSec += dt;
@@ -724,6 +947,7 @@ export class ArenaEngine {
 
     if (this.hitMarkerTimer > 0) this.hitMarkerTimer = Math.max(0, this.hitMarkerTimer - dt);
     if (this.damageFlashTimer > 0) this.damageFlashTimer = Math.max(0, this.damageFlashTimer - dt);
+    if (this.healFlashTimer > 0) this.healFlashTimer = Math.max(0, this.healFlashTimer - dt);
     if (this.cameraShake > 0) this.cameraShake = Math.max(0, this.cameraShake - dt * 6);
     if (this.fireCooldown > 0) this.fireCooldown = Math.max(0, this.fireCooldown - dt);
 
@@ -731,12 +955,13 @@ export class ArenaEngine {
       this.reloadTimer -= dt;
       if (this.reloadTimer <= 0) {
         this.isReloading = false;
-        const needed = MAG_SIZE - this.ammoInMag;
-        const transfer = Math.min(needed, this.ammoReserve);
-        this.ammoInMag += transfer;
-        this.ammoReserve -= transfer;
+        // Unlimited reserve bullets! Always refill full magazine.
+        this.ammoInMag = spec.magSize;
       }
     }
+
+    this.updateDoors(dt);
+    this.updateMedkits(dt, true);
 
     const crouching = this.isCrouchActive();
     const ads = this.isAdsActive();
@@ -758,7 +983,7 @@ export class ArenaEngine {
       strafeIn /= moveMag;
     }
 
-    const baseSpeed = crouching ? 3.8 : ads ? 4.4 : 6.8;
+    const baseSpeed = crouching ? 3.9 : ads ? 4.5 : 7.0;
     const sinY = Math.sin(this.yaw);
     const cosY = Math.cos(this.yaw);
     const moveX = (-sinY * forwardIn + cosY * strafeIn) * baseSpeed * dt;
@@ -782,7 +1007,7 @@ export class ArenaEngine {
     if (wantFire && !this.isReloading && this.fireCooldown <= 0) {
       if (this.ammoInMag > 0) {
         this.firePlayerWeapon();
-      } else if (this.ammoReserve > 0) {
+      } else {
         this.triggerReload();
       }
     }
@@ -801,7 +1026,7 @@ export class ArenaEngine {
       dt,
     );
 
-    const targetFov = ads ? 50 : 72;
+    const targetFov = ads ? spec.adsFov : 72;
     if (Math.abs(this.camera.fov - targetFov) > 0.05) {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 14, dt);
       this.camera.updateProjectionMatrix();
@@ -832,7 +1057,7 @@ export class ArenaEngine {
     const targetWepY = ads ? -0.098 : -0.215;
     const targetWepZ = ads ? -0.25 : -0.34;
     const reloadTilt = this.isReloading
-      ? Math.sin((this.reloadTimer / RELOAD_DURATION) * Math.PI) * 0.65
+      ? Math.sin((this.reloadTimer / spec.reloadDuration) * Math.PI) * 0.65
       : 0;
 
     this.weapon.root.position.x = THREE.MathUtils.damp(
@@ -866,13 +1091,11 @@ export class ArenaEngine {
       dt,
     );
     this.weapon.magazine.position.y = this.isReloading
-      ? -0.07 - Math.sin((this.reloadTimer / RELOAD_DURATION) * Math.PI) * 0.18
+      ? -0.07 - Math.sin((this.reloadTimer / spec.reloadDuration) * Math.PI) * 0.18
       : -0.07;
 
-    // Reciprocating Bolt Carrier motion
     this.weapon.boltCarrier.position.z = -0.06 + this.boltKick * 0.06;
 
-    // Multi-fin volumetric muzzle flash fade
     const flashOpacity = this.muzzleFlashTimer > 0 ? Math.max(0, this.muzzleFlashTimer / 0.048) : 0;
     if (this.muzzleFlashTimer > 0) {
       this.muzzleFlashTimer -= dt;
@@ -893,77 +1116,91 @@ export class ArenaEngine {
   }
 
   private firePlayerWeapon(): void {
-    this.fireCooldown = FIRE_INTERVAL;
+    const spec = WEAPON_CATALOG[this.weaponId];
+    this.fireCooldown = spec.fireInterval;
     this.ammoInMag -= 1;
-    this.sound.playSuppressedShot();
+    this.sound.playWeaponShot(this.weaponId);
 
     const ads = this.isAdsActive();
-    this.recoilPitch += ads ? 0.01 : 0.017;
-    this.recoilYaw += (Math.random() - 0.5) * (ads ? 0.005 : 0.01);
-    this.weaponRecoilZ = 0.048;
+    this.recoilPitch += ads ? spec.recoilPitch * 0.65 : spec.recoilPitch;
+    this.recoilYaw += (Math.random() - 0.5) * (ads ? spec.recoilYaw * 0.6 : spec.recoilYaw);
+    this.weaponRecoilZ = this.weaponId === 'valkyrie' ? 0.085 : 0.048;
     this.boltKick = 1.0;
     this.muzzleFlashTimer = 0.048;
     this.weapon.muzzleFlashGroup.rotation.z = Math.random() * Math.PI;
 
     this.spawnShellCasing();
-
-    const spreadRad = ads ? 0.003 : 0.014;
-    _ndcCenter.set((Math.random() - 0.5) * spreadRad, (Math.random() - 0.5) * spreadRad);
-    _raycaster.setFromCamera(_ndcCenter, this.camera);
-    _raycaster.far = 90;
+    this.weapon.muzzlePoint.getWorldPosition(_v1);
 
     const targets: THREE.Object3D[] = [...this.arena.shootableMeshes];
     for (const e of this.enemies) {
       if (e.alive) targets.push(e.rig.root);
     }
 
-    const hits = _raycaster.intersectObjects(targets, true);
-    this.weapon.muzzlePoint.getWorldPosition(_v1);
+    const spreadRad = ads ? spec.adsSpread : spec.hipSpread;
+    let playedHitAudio = false;
 
-    if (hits.length > 0) {
-      const firstHit = hits[0];
-      const hitEnemyId = firstHit.object.userData.enemyId as number | undefined;
-      const hitZone = firstHit.object.userData.hitZone as string | undefined;
+    for (let p = 0; p < spec.pellets; p++) {
+      _ndcCenter.set(
+        (Math.random() - 0.5) * spreadRad * 2,
+        (Math.random() - 0.5) * spreadRad * 2,
+      );
+      _raycaster.setFromCamera(_ndcCenter, this.camera);
+      _raycaster.far = 95;
 
-      this.spawnTracer(_v1, firstHit.point, true);
+      const hits = _raycaster.intersectObjects(targets, true);
+      const firstHit = hits.find((h) => !h.object.userData.doorPassThrough);
 
-      if (hitEnemyId !== undefined) {
-        const enemy = this.enemies.find((e) => e.id === hitEnemyId && e.alive);
-        if (enemy) {
-          const isHeadshot = hitZone === 'head';
-          const dmg = isHeadshot ? 58 : 28;
-          enemy.hp -= dmg;
-          enemy.hitFlashTimer = 0.1;
-          this.hitMarkerTimer = 0.16;
-          this.hitMarkerCrit = isHeadshot;
+      if (firstHit) {
+        const hitEnemyId = firstHit.object.userData.enemyId as number | undefined;
+        const hitZone = firstHit.object.userData.hitZone as string | undefined;
 
-          const killed = enemy.hp <= 0;
-          if (killed) {
-            enemy.alive = false;
-            enemy.deathTimer = 0;
-            this.kills += 1;
-            if (isHeadshot) {
-              this.headshots += 1;
-              this.hitstopTimer = 0.035;
+        this.spawnTracer(_v1, firstHit.point, true);
+
+        if (hitEnemyId !== undefined) {
+          const enemy = this.enemies.find((e) => e.id === hitEnemyId && e.alive);
+          if (enemy) {
+            const isHeadshot = hitZone === 'head';
+            const dmg = Math.round(spec.damage * (isHeadshot ? spec.headshotMult : 1));
+            enemy.hp -= dmg;
+            enemy.hitFlashTimer = 0.1;
+            this.hitMarkerTimer = 0.16;
+            this.hitMarkerCrit = isHeadshot;
+
+            const killed = enemy.hp <= 0;
+            if (killed) {
+              enemy.alive = false;
+              enemy.deathTimer = 0;
+              this.kills += 1;
+              const reward = isHeadshot ? 175 : 100;
+              this.creditsEarnedRun += reward;
+              this.onCreditsEarned(reward);
+              if (isHeadshot) {
+                this.headshots += 1;
+                this.hitstopTimer = 0.032;
+              }
             }
+            if (!playedHitAudio) {
+              playedHitAudio = true;
+              this.sound.playHitMarker(isHeadshot, killed);
+              this.sound.playImpact(
+                enemy.variant === 'enforcer' ? 'metal' : 'flesh',
+                firstHit.distance,
+              );
+            }
+            this.spawnSparks(firstHit.point, isHeadshot ? 'amber' : 'cyan', killed ? 7 : 3);
           }
-          this.sound.playHitMarker(isHeadshot, killed);
-          this.sound.playImpact(
-            enemy.variant === 'enforcer' ? 'metal' : 'shield',
-            firstHit.distance,
-          );
-          this.spawnSparks(firstHit.point, isHeadshot ? 'amber' : 'cyan', killed ? 8 : 4);
+        } else if (!playedHitAudio || spec.pellets === 1) {
+          this.sound.playImpact('concrete', firstHit.distance);
+          this.spawnSparks(firstHit.point, 'amber', 3);
         }
       } else {
-        this.sound.playImpact('concrete', firstHit.distance);
-        this.spawnSparks(firstHit.point, 'amber', 4);
+        _v2.copy(_raycaster.ray.origin).addScaledVector(_raycaster.ray.direction, 50);
+        this.spawnTracer(_v1, _v2, true);
       }
-    } else {
-      _v2.copy(_raycaster.ray.origin).addScaledVector(_raycaster.ray.direction, 50);
-      this.spawnTracer(_v1, _v2, true);
     }
 
-    if (this.ammoInMag === 0 && this.ammoReserve > 0) {
+    if (this.ammoInMag === 0) {
       this.triggerReload();
     }
     this.emitHud();
@@ -978,7 +1215,6 @@ export class ArenaEngine {
     shell.mesh.position.copy(_v1);
     shell.mesh.rotation.set(Math.random() * 3, Math.random() * 3, Math.random() * 3);
 
-    // Eject to the right & slightly upward relative to camera yaw
     const cosY = Math.cos(this.yaw);
     const sinY = Math.sin(this.yaw);
     const sideSpeed = 2.1 + Math.random() * 0.7;
@@ -1005,6 +1241,9 @@ export class ArenaEngine {
       }
 
       if (this.enemiesToSpawn === 0 && aliveEnemies.length === 0) {
+        this.creditsEarnedRun += 350;
+        this.onCreditsEarned(350);
+
         if (this.wave >= TOTAL_WAVES) {
           this.phase = 'victory';
           this.sound.setCombatIntensity(0.2);
@@ -1015,7 +1254,6 @@ export class ArenaEngine {
         }
         this.wavePhase = 'intermission';
         this.intermissionTimer = 4.0;
-        this.ammoReserve = Math.min(120, this.ammoReserve + 60);
         this.sound.setCombatIntensity(0.26);
         this.sound.playWaveCue('clear');
         this.emitHud();
@@ -1048,11 +1286,11 @@ export class ArenaEngine {
 
       if (e.hitFlashTimer > 0) {
         e.hitFlashTimer -= dt;
-        e.rig.bodyMat.emissive.setHex(0xffffff);
-        e.rig.bodyMat.emissiveIntensity = 0.65;
+        e.rig.jacketMat.emissive.setHex(0xffffff);
+        e.rig.jacketMat.emissiveIntensity = 0.65;
       } else {
-        e.rig.bodyMat.emissive.setHex(0x000000);
-        e.rig.bodyMat.emissiveIntensity = 0;
+        e.rig.jacketMat.emissive.setHex(0x000000);
+        e.rig.jacketMat.emissiveIntensity = 0;
       }
 
       if (e.muzzleFlashTimer > 0) {
@@ -1061,8 +1299,10 @@ export class ArenaEngine {
           0,
           e.muzzleFlashTimer / 0.06,
         );
+        e.rig.upperTorso.rotation.x = -0.09;
       } else {
         (e.rig.muzzleFlash.material as THREE.MeshBasicMaterial).opacity = 0;
+        e.rig.upperTorso.rotation.x = THREE.MathUtils.damp(e.rig.upperTorso.rotation.x, 0, 14, dt);
       }
 
       const dxP = this.playerPos.x - e.rig.root.position.x;
@@ -1111,16 +1351,16 @@ export class ArenaEngine {
 
       if (e.state === 'telegraph') {
         e.telegraphTimer -= dt;
-        e.rig.visorMat.emissiveIntensity = 4.6;
+        e.rig.accentMat.emissiveIntensity = 4.4;
         if (e.telegraphTimer <= 0) {
-          e.rig.visorMat.emissiveIntensity = 2.5;
+          e.rig.accentMat.emissiveIntensity = 1.8;
           e.state = 'strafe';
           e.fireCooldown = Math.max(0.65, 1.7 - this.wave * 0.09) + Math.random() * 0.7;
           this.fireEnemyWeapon(e, distToPlayer);
         }
       } else {
         e.fireCooldown -= dt;
-        if (e.fireCooldown <= 0 && distToPlayer < 34) {
+        if (e.fireCooldown <= 0 && distToPlayer < 36) {
           if (this.hasLineOfSight(e.rig.root.position, this.playerPos)) {
             e.state = 'telegraph';
             e.telegraphTimer = 0.34;
@@ -1141,7 +1381,8 @@ export class ArenaEngine {
     _raycaster.set(_v1, _dir);
     _raycaster.far = dist - 0.3;
     const obsHits = _raycaster.intersectObjects(this.arena.shootableMeshes, false);
-    return obsHits.length === 0;
+    const blockingHit = obsHits.find((h) => !h.object.userData.doorPassThrough);
+    return !blockingHit;
   }
 
   private fireEnemyWeapon(e: EnemyEntity, distToPlayer: number): void {
@@ -1218,6 +1459,7 @@ export class ArenaEngine {
   }
 
   private spawnSparks(pos: THREE.Vector3, color: 'cyan' | 'amber', count: number): void {
+    if (this.settings.graphics === 'low') return;
     let spawned = 0;
     for (const s of this.sparks) {
       if (s.active) continue;
@@ -1297,6 +1539,7 @@ export class ArenaEngine {
   private collidesAny(x: number, z: number, radius: number, boxes: ObstacleBox[]): boolean {
     for (let i = 0; i < boxes.length; i++) {
       const box = boxes[i];
+      if (box.disabled) continue;
       if (
         x + radius > box.minX &&
         x - radius < box.maxX &&
@@ -1310,9 +1553,12 @@ export class ArenaEngine {
   }
 
   private emitHud(): void {
+    const spec = WEAPON_CATALOG[this.weaponId];
     const aliveCount = this.enemies.filter((e) => e.alive).length + this.enemiesToSpawn;
     this.onHudUpdate({
       phase: this.phase,
+      mapId: this.arena.mapId,
+      weaponId: this.weaponId,
       hp: Math.ceil(this.hp),
       maxHp: this.maxHp,
       shield: Math.ceil(this.shield),
@@ -1324,19 +1570,25 @@ export class ArenaEngine {
       wavePhase: this.wavePhase,
       intermissionSec: Math.max(0, this.intermissionTimer),
       ammoInMag: this.ammoInMag,
-      ammoReserve: this.ammoReserve,
-      magSize: MAG_SIZE,
-      weaponName: 'AR-7X',
+      magSize: spec.magSize,
+      weaponName: spec.name,
       isReloading: this.isReloading,
-      reloadProgress: this.isReloading ? 1 - this.reloadTimer / RELOAD_DURATION : 0,
+      reloadProgress: this.isReloading ? 1 - this.reloadTimer / spec.reloadDuration : 0,
       isAds: this.isAdsActive(),
       isCrouching: this.isCrouchActive(),
       crosshairSpread: this.crosshairSpread,
       hitMarkerTimer: this.hitMarkerTimer,
       hitMarkerCrit: this.hitMarkerCrit,
       damageFlashTimer: this.damageFlashTimer,
+      healFlashTimer: this.healFlashTimer,
+      nearbyDoorPrompt: this.nearbyDoor
+        ? this.nearbyDoor.isOpen
+          ? 'CLOSE DOOR'
+          : 'OPEN DOOR'
+        : null,
       kills: this.kills,
       headshots: this.headshots,
+      creditsEarnedRun: this.creditsEarnedRun,
       totalElapsedSec: this.totalElapsedSec,
       pointerLocked: this.pointerLocked,
     });
